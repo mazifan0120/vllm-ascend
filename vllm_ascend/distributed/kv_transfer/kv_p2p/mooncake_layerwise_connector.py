@@ -219,6 +219,7 @@ class SendReqInfo:
     local_transferred_tokens: int
     local_computed_tokens: int
     request: "Request"
+    restore_only: bool = False
 
     def extend_local_block_ids(self, new_block_ids: list[list[int]]) -> None:
         """extend local block ids for this step"""
@@ -775,6 +776,8 @@ class MooncakeLayerwiseConnectorMetadata(KVConnectorMetadata):
         self.decode_targets: tuple[TargetId, ...] = ()
         self.prefill_chunks: tuple[PrefillChunk, ...] = ()
         self.prefill_cancelled: tuple[TargetId, ...] = ()
+        self.prefill_restores: dict[str, TargetId] = {}
+        self.prefill_without_forward = False
 
     def add_new_req(
         self,
@@ -942,6 +945,10 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.wait_for_layer_reuse(layer_idx)
 
+    def prefill_slots(self) -> SlotBarrier:
+        assert self.connector_worker is not None
+        return self.connector_worker._prefill_slots
+
     def on_kv_cache_written(self, layer_name: str = "") -> None:
         if not self._is_kv_producer or not self.has_connector_metadata():
             return
@@ -963,6 +970,8 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         worker = self.connector_worker
         if worker is not None and worker.layerwise_host_prefill:
             worker.finish_prefill_step()
+            if self.has_connector_metadata():
+                worker.virtual_request.update(self._connector_metadata.prefill_restores)
 
     def get_kv_connector_stats(self) -> LayerwiseTransferStats | None:
         worker = self.connector_worker
@@ -991,9 +1000,19 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return LayerwiseTransferPromMetrics(vllm_config, metric_types, labelnames, per_engine_labelvalues)
 
+    def send_restored_layer(self, layer: int) -> None:
+        worker = self.connector_worker
+        assert worker is not None and worker.prefill_store_bound
+        if worker._prefill_layer_order[worker.current_layer] != layer:
+            raise RuntimeError("Store restore order differs from Prefill sender layers")
+        worker._emit_prefill_layer("", restored=True)
+        worker.current_layer += 1
+
 
 class MooncakeLayerwiseConnectorScheduler:
     """Implementation of Scheduler side methods"""
+
+    prefill_restore = False
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, engine_id: str):
         self.vllm_config = vllm_config
@@ -1300,6 +1319,7 @@ class MooncakeLayerwiseConnectorScheduler:
                 local_transferred_tokens=local_transferred_tokens,
                 local_computed_tokens=local_computed_tokens,
                 request=request,
+                restore_only=self.prefill_restore and num_external_tokens == request.num_prompt_tokens,
             )
 
     def build_connector_meta(
@@ -1418,6 +1438,12 @@ class MooncakeLayerwiseConnectorScheduler:
         computed = dict(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
         computed.update((request.req_id, request.num_computed_tokens) for request in output.scheduled_new_reqs)
         scheduled_tokens = output.num_scheduled_tokens
+        if self.prefill_restore:
+            scheduled_tokens = dict(scheduled_tokens)
+            for request_id, info in requests.items():
+                if info.restore_only:
+                    scheduled_tokens[request_id] = 0
+                    computed[request_id] = info.request.num_prompt_tokens
         chunks = []
         for request_id, scheduled in scheduled_tokens.items():
             if (info := requests.get(request_id)) is None:
@@ -1451,10 +1477,15 @@ class MooncakeLayerwiseConnectorScheduler:
                 Span(start, end),
             )
             chunks.append(chunk)
+            if info.restore_only:
+                if start != 0 or not chunk.finished or request_id in output.num_scheduled_tokens:
+                    raise RuntimeError("Restore-only transfer requires an entire prompt without model work")
+                meta.prefill_restores[request_id] = allocation.target
             info.update_computed_tokens(end)
             if chunk.finished:
                 requests.pop(request_id)
         meta.prefill_chunks = tuple(chunks)
+        meta.prefill_without_forward = bool(meta.prefill_restores) and not output.total_num_scheduled_tokens
 
     def _access_metaserver(self, url, message):
         success = False
@@ -1514,6 +1545,8 @@ class MooncakeLayerwiseConnectorWorker:
         if self.layerwise_host_prefill:
             self._prefill_write_stats_lock = threading.Lock()
             self._prefill_write_stats = LayerwiseTransferStats(data={})
+        self.prefill_store_bound = False
+        self.prefill_main_config: dict | None = None
         self.decode_handshake: LayerwiseDecodeHandshake | None = None
         self._decode_uses: tuple[tuple[TargetId, int], ...] = ()
         self.num_kv_cache_groups = len(self.kv_cache_config.kv_cache_groups)
@@ -1885,6 +1918,8 @@ class MooncakeLayerwiseConnectorWorker:
 
     def _register_prefill_sources(self, kv_caches) -> None:
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_layout import (
+            build_prefill_main_layout,
+            get_layerwise_kv_cache_specs,
             get_layerwise_physical_layer_index,
         )
 
@@ -1921,6 +1956,13 @@ class MooncakeLayerwiseConnectorWorker:
                     indexers.append(atom)
                 sources[layer][EntryId(layer, component, position)] = (source, group)
         slots = tuple((layer,) for layer in sorted(sources))
+        if self.prefill_main_config is not None:
+            if not self.prefill_store_bound:
+                raise RuntimeError("Shared Prefill Main slots require a bound Store")
+            layout = build_prefill_main_layout(
+                get_layerwise_kv_cache_specs(self.kv_cache_config), self.total_layers, self.prefill_main_config
+            )
+            slots = layout.buffer_slots
         regions = collect_bounded_register_regions(prefill_source_atoms(main, indexers, slots))
         validate_register_region_count(RegisterRegions(ptrs=regions.ptrs, lengths=regions.lengths))
         global_te.register_buffer(regions.ptrs, regions.lengths, regions.locations, require_exact=True)
@@ -1964,7 +2006,7 @@ class MooncakeLayerwiseConnectorWorker:
             self._prefill_control_stop.set()
             self._prefill_control_thread.join()
 
-    def _emit_prefill_layer(self, layer_name: str) -> None:
+    def _emit_prefill_layer(self, layer_name: str, *, restored: bool = False) -> None:
         if not self._prefill_batch or self.current_layer >= len(self._prefill_layer_order):
             return
         layer = self._prefill_layer_order[self.current_layer]
@@ -1972,13 +2014,15 @@ class MooncakeLayerwiseConnectorWorker:
             raise RuntimeError(f"Layerwise Prefill observed {layer_name} while expecting layer {layer}")
         if layer in self._prefill_emitted:
             return
-        epoch = self._prefill_slots.begin_write(layer)
-        wait_ready = torch.npu.current_stream().record_event().synchronize
+        epoch = self._prefill_slots.epoch(layer) if self.prefill_store_bound else self._prefill_slots.begin_write(layer)
+        # Store publishes the ready epoch after returning from its synchronous GET.
+        wait_ready = None if restored else torch.npu.current_stream().record_event().synchronize
         for sender, chunk in self._prefill_batch:
             sources = {key: (view, chunk.blocks[group]) for key, (view, group) in self._prefill_sources[layer].items()}
             if job := sender.reserve_layer(chunk.allocation.target, epoch, chunk.span, sources, wait_ready):
                 self.kv_send_layer_thread.send_queue.put(partial(sender.execute, job))
-        self._prefill_slots.seal(epoch)
+        if not self.prefill_store_bound:
+            self._prefill_slots.seal(epoch)
         self._prefill_emitted.add(layer)
 
     def finish_prefill_step(self) -> None:
@@ -2359,6 +2403,15 @@ class MooncakeLayerwiseConnectorWorker:
                 raise RuntimeError("Previous Prefill step did not drain its native transfers")
             self._prefill_control.finish(metadata.prefill_cancelled, cancel=True)
             self._prefill_batch = self._prefill_control.prepare(metadata.prefill_chunks)
+            if metadata.prefill_restores:
+                attached = {chunk.allocation.target for _, chunk in self._prefill_batch}
+                restores = set(metadata.prefill_restores.values())
+                if any(
+                    chunk.allocation.target in restores and chunk.allocation.target not in attached
+                    for chunk in metadata.prefill_chunks
+                    if self.tp_rank < len(chunk.refs)
+                ):
+                    raise RuntimeError("Restore-only Prefill could not attach its Decode target")
             self._prefill_emitted.clear()
             return
         self._cache_write_events = [None] * self.total_layers
@@ -2761,7 +2814,13 @@ class MooncakeLayerwiseConnectorWorker:
             )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        pass
+        if not self.prefill_store_bound:
+            return
+        if (
+            self.current_layer >= len(self._prefill_layer_order)
+            or self._prefill_layers_by_name.get(layer_name) != self._prefill_layer_order[self.current_layer]
+        ):
+            raise RuntimeError(f"Unexpected Prefill KV load at {layer_name!r}, step layer {self.current_layer}")
 
 
 @contextlib.contextmanager
