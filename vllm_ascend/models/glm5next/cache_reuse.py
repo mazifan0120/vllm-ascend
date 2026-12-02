@@ -30,3 +30,5 @@ GLM_DSA_SPEC_REUSE_RULES: SpecReuseRules = MappingProxyType(
         AscendSFAIndexerCacheSpec: True,
     }
 )
+
+GLM_DSA_MOONCAKE_SPEC_REUSE_RULES: SpecReuseRules = MappingProxyType({AscendMLAAttentionSpec: True})

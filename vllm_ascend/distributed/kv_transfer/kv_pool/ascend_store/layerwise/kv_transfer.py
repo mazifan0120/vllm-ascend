@@ -4,7 +4,7 @@ import json
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -107,6 +107,7 @@ class LayerBatchBuilder:
         layer_byte_offset: int = 0,
     ) -> None:
         self.page_size_bytes = page_size_bytes
+        self._token_database = token_database
         self.num_layers = num_layers
         self.group_id = group_id
         self.layer_byte_offset = layer_byte_offset
@@ -386,6 +387,7 @@ class LayerBatchBuilder:
         is_last_chunks: list[bool | None] = []
         all_load_keys: list[str] = []
         seen_save_keys: set[str] = set()
+        range_tokens: dict[int, int] = {}
 
         for block_range in task.block_ranges:
             request = block_range.request
@@ -421,6 +423,8 @@ class LayerBatchBuilder:
                 if key is None or (is_save and key in seen_save_keys):
                     continue
                 block_ids.append(block_id)
+                if request.range_tokens and key in request.range_tokens:
+                    range_tokens[len(block_keys)] = request.range_tokens[key]
                 block_keys.append(key)
                 if is_save:
                     seen_save_keys.add(key)
@@ -431,6 +435,8 @@ class LayerBatchBuilder:
                     raise RuntimeError(f"ReqMeta block metadata does not cover partial block {partial_block_index}")
                 if last_block_key is not None and (not is_save or last_block_key not in seen_save_keys):
                     block_ids.append(request_block_ids[partial_block_index])
+                    if request.range_tokens and last_block_key in request.range_tokens:
+                        range_tokens[len(block_keys)] = request.range_tokens[last_block_key]
                     block_keys.append(last_block_key)
                     if is_save:
                         seen_save_keys.add(last_block_key)
@@ -442,12 +448,15 @@ class LayerBatchBuilder:
             req_ids=req_ids,
             is_last_chunks=is_last_chunks,
             load_keys=all_load_keys,
+            range_tokens=range_tokens,
         )
 
     def build_addrs(
         self,
         shared: SharedBlockData,
         layer_id: int,
+        *,
+        reuse_range_rows: bool = False,
     ) -> LayerBatchReqMeta | LayerRangeReqMeta:
         """Compute per-layer addresses from pre-computed shared block data."""
         if shared.block_keys is not None:
@@ -465,14 +474,40 @@ class LayerBatchBuilder:
             # Build the whole layer's address table in one NumPy operation.
             # A prefix read may carry hundreds of block IDs in this hot path.
             all_buffers = (layer_base_addrs + shared.block_ids_arr[:, None] * layer_block_stride).tolist()
+            row_sizes = [sizes] * len(all_buffers) if reuse_range_rows else [sizes.copy() for _ in all_buffers]
+            row_offsets = [offsets] * len(all_buffers) if reuse_range_rows else [offsets.copy() for _ in all_buffers]
+            if shared.range_tokens:
+                block_tokens = self._token_database.get_block_size(self.group_id)
+                segments = self._token_database.group_cache_entry_segments.get(self.group_id)
+                layer_segments = segments[base_offset:end_offset] if segments else [(0, 1)] * len(sizes)
+                for row, tokens in shared.range_tokens.items():
+                    if not 0 < tokens <= block_tokens:
+                        raise ValueError("Invalid token count for a Prefill snapshot range")
+                    cropped_buffers, cropped_sizes, cropped_offsets = [], [], []
+                    for addr, size, offset, (part, count) in zip(
+                        all_buffers[row], sizes, offsets, layer_segments, strict=True
+                    ):
+                        if block_tokens % count:
+                            raise ValueError("Prefill snapshot segments must contain whole tokens")
+                        segment_tokens = block_tokens // count
+                        if size % segment_tokens:
+                            raise ValueError("Prefill snapshot segments must use contiguous token rows")
+                        valid_tokens = min(segment_tokens, tokens - part * segment_tokens)
+                        if valid_tokens > 0:
+                            cropped_buffers.append(addr)
+                            cropped_sizes.append(size // segment_tokens * valid_tokens)
+                            cropped_offsets.append(offset)
+                    all_buffers[row] = cropped_buffers
+                    row_sizes[row] = cropped_sizes
+                    row_offsets[row] = cropped_offsets
             return LayerRangeReqMeta(
                 req_ids=shared.req_ids,
                 layer_id=layer_id,
                 block_ids=shared.block_ids_arr.tolist(),
                 keys=shared.block_keys,
                 all_buffers=all_buffers,
-                all_sizes=[sizes.copy() for _ in shared.block_ids_arr],
-                all_offsets=[offsets.copy() for _ in shared.block_ids_arr],
+                all_sizes=row_sizes,
+                all_offsets=row_offsets,
                 load_keys=shared.load_keys,
             )
 
@@ -861,6 +896,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         invalid_block_ids: set[int] | None = None,
         invalid_block_ids_lock: threading.Lock | None = None,
         load_abort_event: threading.Event | None = None,
+        prepare_range_reads_before_wait: bool = False,
     ):
         super().__init__(
             m_store,
@@ -884,6 +920,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._load_abort_event = load_abort_event or threading.Event()
+        self._prepare_range_reads_before_wait = prepare_range_reads_before_wait
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
@@ -984,7 +1021,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
 
     def _wait_for_reuse_saves(self, data: LayerLoadTask) -> bool:
         for source in data.wait_for_save_layers:
-            if not self._wait_for_event(self.layer_save_finished_events[source], self.save_failure_checker):
+            if not self._wait_for_event(
+                self.layer_save_finished_events[source], self.save_failure_checker, abort_event=self._load_abort_event
+            ):
                 return False
             if self.save_failure_checker is not None:
                 self.save_failure_checker()
@@ -999,25 +1038,24 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
     def _handle_range_layer_task(self, data: LayerLoadTask) -> None:
         layer_id = data.layer_id
         try:
+            # Address arithmetic is independent of the slot contents. Do it
+            # while the previous layer's attention, PUT, or P/D read is in flight.
+            ranges = None
+            if self._prepare_range_reads_before_wait:
+                ranges = list(self._range_requests(data))
             if data.compute_boundary is not None:
                 data.compute_boundary.synchronize()
             if not self._wait_for_reuse_saves(data):
                 return
 
             if data.load_gate is not None:
-                if not self._wait_for_event(data.load_gate):
+                if not self._wait_for_event(data.load_gate, abort_event=self._load_abort_event):
                     return
+            if self._load_abort_event.is_set():
+                return
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(layer_id)
-            for task in data.transfer_tasks:
-                shared = task.shared_block_data
-                if shared is None:
-                    raise RuntimeError("Layerwise range load requires shared block metadata")
-                builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-                req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
-                if not isinstance(req_meta, LayerRangeReqMeta):
-                    raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
-                req_meta.layer_id = layer_id
+            for task, shared, req_meta in ranges if ranges is not None else self._range_requests(data):
                 # Resident and shared layers can select different requests within one group.
                 previous = self._group_load_indices.get(task.group_id)
                 self._active_load_indices = previous[1] if previous is not None and previous[0] is shared else None
@@ -1037,6 +1075,24 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             if not self.layer_load_finished_events[layer_id].is_set():
                 self.layer_load_finished_events[layer_id].set()
             self.request_queue.task_done()
+
+    def _range_requests(
+        self, data: LayerLoadTask
+    ) -> Iterator[tuple[LayerTransferTask, SharedBlockData, LayerRangeReqMeta]]:
+        for task in data.transfer_tasks:
+            shared = task.shared_block_data
+            if shared is None:
+                raise RuntimeError("Layerwise range load requires shared block metadata")
+            builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
+            if self._prepare_range_reads_before_wait:
+                # Mooncake consumes the size and offset rows without mutating them.
+                req_meta = builder.build_addrs(shared, task.layer_idx_in_group, reuse_range_rows=True)
+            else:
+                req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
+            if not isinstance(req_meta, LayerRangeReqMeta):
+                raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
+            req_meta.layer_id = data.layer_id
+            yield task, shared, req_meta
 
     def _get_h2d_stagger_delay_us(self, layer_id: int) -> int:
         if self.h2d_stagger_us <= 0:

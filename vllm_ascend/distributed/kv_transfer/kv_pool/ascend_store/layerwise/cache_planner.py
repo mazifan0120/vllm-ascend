@@ -37,11 +37,24 @@ SPEC_REUSE_RULES = MappingProxyType(
 )
 
 
+def is_mooncake_dsa_prefill_reuse(vllm_config: VllmConfig, extra_config: dict[str, Any]) -> bool:
+    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+    return (
+        getattr(text_config, "model_type", None) == "glm_moe_dsa"
+        and getattr(vllm_config.kv_transfer_config, "kv_role", None) == "kv_producer"
+        and str(extra_config.get("backend", "mooncake")).strip().lower() == "mooncake"
+    )
+
+
 def get_spec_reuse_rules(vllm_config: VllmConfig) -> SpecReuseRules | None:
     text_config = getattr(vllm_config.model_config, "hf_text_config", None)
     model_type = getattr(text_config, "model_type", None)
     if not isinstance(model_type, str):
         return None
+    if model_type == "glm_moe_dsa":
+        extra_config = get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None))
+        if extra_config is not None and is_mooncake_dsa_prefill_reuse(vllm_config, extra_config):
+            return resolve_obj_by_qualname("vllm_ascend.models.glm5next.cache_reuse.GLM_DSA_MOONCAKE_SPEC_REUSE_RULES")
     path = SPEC_REUSE_RULES.get(model_type)
     return resolve_obj_by_qualname(path) if path is not None else None
 
