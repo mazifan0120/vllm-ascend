@@ -25,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key_offload import (
     BlockKeySnapshot,
     _load_entries,
+    _private_full_key,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -36,7 +37,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 
 
 class TestMooncakeOffload(unittest.TestCase):
-    def make_ring(self, buffers=1, hybrid=False, block_size=16, num_blocks=9, native_mtp=False):
+    def make_ring(
+        self, buffers=1, hybrid=False, block_size=16, num_blocks=9, native_mtp=False, *, prefill=False, **worker_args
+    ):
         names = [f"model.layers.{layer}.kv" for layer in range(4)]
         spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype="uint8")
         if native_mtp:
@@ -70,8 +73,11 @@ class TestMooncakeOffload(unittest.TestCase):
             num_hidden_layers=4,
             kv_cache_config=config,
             use_layerwise=True,
+            use_mla=prefill,
+            model_type="glm_moe_dsa" if prefill else None,
             cache_block_size=block_size,
-            extra_config={"backend": "mooncake", "use_layerwise": True},
+            extra_config={"backend": "mooncake", "use_layerwise": True, **worker_args.pop("extra_config", {})},
+            **worker_args,
         )
         worker.vllm_config.speculative_config = None
         worker.m_store = MemoryRangeStore()
@@ -177,6 +183,132 @@ class TestMooncakeOffload(unittest.TestCase):
                 self.run_step(worker, arrays, self.request(32, previous=20), 20)
                 self.run_step(worker, arrays, self.request(48, previous=32, last=True), 32)
                 self.assertFalse(errors)
+
+    def test_prefill_partial_snapshot_copies_only_valid_token_rows(self):
+        worker, arrays, errors = self.make_ring(prefill=True)
+        arrays[0].fill(255)
+        self.run_step(worker, arrays, self.request(20))
+        snapshot = worker._block_key_snapshots["request"][0][1]
+        saved = np.frombuffer(worker.m_store.objects[snapshot.key], dtype=np.uint8).reshape(4, 32)
+        np.testing.assert_array_equal(saved[:, :8], np.broadcast_to(np.arange(11, 15)[:, None], (4, 8)))
+        np.testing.assert_array_equal(saved[:, 8:], 0)
+        self.run_step(worker, arrays, self.request(32, previous=20), 20)
+        self.assertIn(snapshot.key, worker.m_store.complete)
+        self.run_step(worker, arrays, self.request(48, previous=32), 32)
+        self.assertNotIn(snapshot.key, worker.m_store.objects)
+        self.assertFalse(errors)
+
+    def test_prefill_get_addresses_are_prepared_before_slot_wait(self):
+        worker, arrays, errors = self.make_ring(
+            prefill=True,
+            extra_config={"layerwise_max_transfer_blocks": 64, "layerwise_get_max_transfer_blocks": 1},
+        )
+        self.run_step(worker, arrays, self.request(32))
+        recv = worker.kv_recv_thread
+        steps = []
+        build_addrs = recv.group_builders[0].build_addrs
+        wait = recv._wait_for_reuse_saves
+        copy_get = worker.m_store.batch_copy_get
+
+        def prepare(*args, **kwargs):
+            steps.append("prepare")
+            return build_addrs(*args, **kwargs)
+
+        def wait_for_slot(task):
+            steps.append("wait")
+            return wait(task)
+
+        def load(keys, *args):
+            self.assertEqual(len(keys), 1)
+            steps.append("load")
+            return copy_get(keys, *args)
+
+        with (
+            patch.object(recv.group_builders[0], "build_addrs", side_effect=prepare),
+            patch.object(recv, "_wait_for_reuse_saves", side_effect=wait_for_slot),
+            patch.object(worker.m_store, "batch_copy_get", side_effect=load),
+        ):
+            self.run_step(worker, arrays, self.request(48, previous=32), 32)
+        self.assertEqual(steps, ["prepare", "wait", "load", "load"] * 4)
+        self.assertFalse(errors)
+
+    def test_sharded_prefill_writers_publish_disjoint_keys_and_restore_shared_history(self):
+        workers = [
+            self.make_ring(prefill=True, tp_rank=rank, tp_size=2, extra_config={"layerwise_prefill_put_writers": 2})
+            for rank in range(2)
+        ]
+        store = workers[0][0].m_store
+        # The receiver threads retain the store passed at registration.
+        follower = workers[1][0]
+        follower.m_store = follower.kv_recv_thread.m_store = follower.kv_send_thread.m_store = store
+        with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.get_tp_group"):
+            for step, (end, previous) in enumerate(((48, 0), (64, 48))):
+                for rank, (worker, arrays, errors) in enumerate(workers):
+                    request = self.request(end, previous=previous)
+                    with patch.object(store, "batch_put_start", wraps=store.batch_put_start) as start:
+                        self.run_step(worker, arrays, request, previous)
+                    if step == 0:
+                        indices = range(rank, 3, 2)
+                    else:
+                        indices = (3,) if rank == 1 else ()
+                    expected = [
+                        worker._make_layerwise_full_key(0, request.block_hashes[index].hex()) for index in indices
+                    ]
+                    self.assertEqual([key for call in start.call_args_list for key in call.args[0]], expected)
+                    self.assertFalse(errors)
+
+    def test_unreadable_competing_public_put_preserves_running_prefix(self):
+        worker, arrays, errors = self.make_ring(prefill=True)
+        store = worker.m_store
+        public = worker._make_layerwise_full_key(0, b"hash-0".hex())
+        start_put = store.batch_put_start
+        start_get = store.batch_get_start
+
+        def put(keys, sizes):
+            return [
+                -705 if key == public else start_put([key], [size])[0] for key, size in zip(keys, sizes, strict=True)
+            ]
+
+        def get(keys):
+            return [-703 if key == public else start_get([key])[0] for key in keys]
+
+        with (
+            patch.object(store, "batch_put_start", side_effect=put),
+            patch.object(store, "batch_get_start", side_effect=get),
+        ):
+            self.run_step(worker, arrays, self.request(16))
+            fallback = _private_full_key(public, worker._prefill_request_scopes["request"])
+            self.assertIn(fallback, store.complete)
+            self.assertNotIn(public, store.complete)
+            self.run_step(worker, arrays, self.request(32, previous=16), 16)
+        self.assertFalse(errors)
+
+    def test_mtp_prefix_requires_the_same_successor_and_preserves_private_tail(self):
+        worker, arrays, errors = self.make_ring(prefill=True)
+        worker._prefill_mtp_keys = True
+        self.run_step(worker, arrays, self.request(32))
+        public_key = worker._make_layerwise_full_key(0, "prefill_mtp1:0:686173682d31")
+        snapshot = worker._block_key_snapshots["request"][0][1]
+        self.assertEqual(worker.m_store.complete, {public_key, snapshot.key})
+
+        scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler._prefill_mtp_keys = True
+        scheduler.hash_block_size = 16
+        scheduler._make_layerwise_hit_check_keys = lambda group, identity: [
+            worker._make_layerwise_full_key(group, identity)
+        ]
+        scheduler._query_layerwise_block_hits = lambda rows: [key in worker.m_store.complete for (key,) in rows]
+        request = SimpleNamespace(block_hashes=[b"hash-0", b"hash-1"])
+        self.assertEqual(scheduler._query_contiguous_group_hits(request, 16, [16], 0), [(16, 1, 1)])
+        request.block_hashes[1] = b"other-successor"
+        self.assertEqual(scheduler._query_contiguous_group_hits(request, 16, [16], 0), [(0, 0, 1)])
+        self.assertEqual(scheduler._query_contiguous_group_hits(request, 32, [16, 32], 0), [(0, 0, 1), (0, 0, 0)])
+
+        decode_step = self.request(48, previous=32)
+        decode_step.num_prompt_tokens = 32
+        self.run_step(worker, arrays, decode_step, 32)
+        self.assertNotIn(worker._make_layerwise_full_key(0, "prefill_mtp1:1:686173682d32"), worker.m_store.complete)
+        self.assertFalse(errors)
 
     def test_shared_metadata_is_built_once_per_group(self):
         worker, arrays, _ = self.make_ring()
