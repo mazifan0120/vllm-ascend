@@ -1024,7 +1024,8 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         receiver.sync_save_events[0].synchronize.side_effect = lambda: calls.append("layer_end")
         receiver.external_slot_release_waiter = lambda _source: calls.append("release")
         receiver.save_failure_checker = None
-        receiver._wait_for_event = MagicMock(side_effect=lambda event, *_: event.wait(0))
+        receiver._load_abort_event = threading.Event()
+        receiver._wait_for_event = MagicMock(side_effect=lambda event, *_args, **_kwargs: event.wait(0))
         load = LayerLoadTask((0,), [], 1)
 
         self.assertFalse(receiver._wait_for_reuse_saves(load))

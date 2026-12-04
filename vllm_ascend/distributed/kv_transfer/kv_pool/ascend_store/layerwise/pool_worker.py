@@ -510,8 +510,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if thread.is_alive():
                 thread.join()
         try:
+            if self.use_block_key_layerwise:
+                self._end_layerwise_load_keys(self._layerwise_session_tracker.release_all())
             if self._owned_prefill_snapshot_keys:
-                self._release_layerwise_requests_terminal(set(self._owned_prefill_snapshot_keys))
                 for keys in self._owned_prefill_snapshot_keys.values():
                     self._retired_prefill_snapshot_keys.update(keys)
                 self._owned_prefill_snapshot_keys.clear()
@@ -745,7 +746,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         retire = getattr(self.m_store, "retire_private_keys", None)
         if not callable(retire):
             return
-        for keys in self._layerwise_key_batches(list(self._retired_prefill_snapshot_keys)):
+        unowned = self._layerwise_session_tracker.unowned_load_keys(self._retired_prefill_snapshot_keys)
+        for keys in self._layerwise_key_batches(unowned):
             try:
                 self._retired_prefill_snapshot_keys.difference_update(retire(keys))
             except Exception:
@@ -1695,9 +1697,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         try:
             self._drain_attention_transfers()
         except Exception:
-            self._layer_load_aborted.set()
-            self._data_plane.finish_sessions()
+            self._abort_layerwise_save()
             raise
+
+    def _abort_layerwise_save(self) -> None:
+        self._layer_load_aborted.set()
+        if self.use_block_key_layerwise and self.layerwise_offload:
+            # Prefetched reads must stop before their GET sessions are closed.
+            get_attention_load_gate().cancel()
+            with suppress(Exception):
+                self._drain_attention_transfers(drain_recv=True, full=True)
+        self._data_plane.finish_sessions()
 
     def _submit_layer_save(self, layer_id: int) -> None:
         """Queue this layer's PUT after its cache writes, without advancing the layer."""
@@ -1921,7 +1931,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         except Exception:
             if hasattr(self, "_layer_load_aborted"):
                 self._layer_load_aborted.set()
-            if getattr(self, "block_key_hybrid", False):
+            if getattr(self, "block_key_hybrid", False) or (self.use_block_key_layerwise and self.layerwise_offload):
                 load_gate.cancel()
                 # Range calls must finish before releasing their get sessions.
                 with suppress(Exception):
@@ -1954,17 +1964,23 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             num_local = self.num_layers
         if self.current_layer >= num_local:
             return
-        # Record KV readiness and submit this layer's PUT at the layer end.
-        self._submit_layer_save(self.current_layer)
-        if self.block_key_hybrid:
-            # Apply the send backlog policy after this layer's put is enqueued.
-            self._finish_attention_window()
-        if self.current_layer == num_local - 1:
-            if _LW_DEFER_LAST_SAVE and not (self.use_block_key_layerwise and self.layerwise_offload):
-                # The next step drains pending saves before it can reuse cache pages.
-                self._pending_last_save_drain = True
-            else:
-                self._wait_for_final_layer_save(num_local)
+        block_key_offload = self.use_block_key_layerwise and self.layerwise_offload
+        try:
+            # Record KV readiness and submit this layer's PUT at the layer end.
+            self._submit_layer_save(self.current_layer)
+            if self.block_key_hybrid:
+                # Apply the send backlog policy after this layer's put is enqueued.
+                self._finish_attention_window()
+            if self.current_layer == num_local - 1:
+                if _LW_DEFER_LAST_SAVE and not block_key_offload:
+                    # The next step drains pending saves before it can reuse cache pages.
+                    self._pending_last_save_drain = True
+                else:
+                    self._wait_for_final_layer_save(num_local)
+        except Exception:
+            if block_key_offload and self._current_layerwise_request_ids:
+                self._abort_layerwise_save()
+            raise
         self.current_layer += 1
 
     def _wait_for_final_layer_save(self, num_local: int) -> None:

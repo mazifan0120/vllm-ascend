@@ -1021,7 +1021,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
 
     def _wait_for_reuse_saves(self, data: LayerLoadTask) -> bool:
         for source in data.wait_for_save_layers:
-            if not self._wait_for_event(self.layer_save_finished_events[source], self.save_failure_checker):
+            if not self._wait_for_event(
+                self.layer_save_finished_events[source], self.save_failure_checker, abort_event=self._load_abort_event
+            ):
                 return False
             if self.save_failure_checker is not None:
                 self.save_failure_checker()
@@ -1047,8 +1049,10 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 return
 
             if data.load_gate is not None:
-                if not self._wait_for_event(data.load_gate):
+                if not self._wait_for_event(data.load_gate, abort_event=self._load_abort_event):
                     return
+            if self._load_abort_event.is_set():
+                return
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(layer_id)
             for task, shared, req_meta in ranges if ranges is not None else self._range_requests(data):

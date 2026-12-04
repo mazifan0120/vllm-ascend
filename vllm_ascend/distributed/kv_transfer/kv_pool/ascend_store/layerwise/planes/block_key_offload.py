@@ -322,21 +322,16 @@ def prepare_offload_sessions(
             return _private_full_key(key, scopes[view.req_id])
         return None
 
-    try:
-        if scopes:
-            worker._open_layerwise_get_sessions(get_slots, fallback_key=fallback_key)
-        else:
-            worker._open_layerwise_get_sessions(get_slots)
-        worker._check_hybrid_load_errors()
-        owned_snapshots = _open_puts(worker, put_slots, scopes)
-        for views in groups.values():
-            for view in views:
-                if not any(view.save_block_keys):
-                    view.save_block_keys = []
-    except Exception:
-        worker._layer_load_aborted.set()
-        worker._data_plane.finish_sessions()
-        raise
+    if scopes:
+        worker._open_layerwise_get_sessions(get_slots, fallback_key=fallback_key)
+    else:
+        worker._open_layerwise_get_sessions(get_slots)
+    worker._check_hybrid_load_errors()
+    owned_snapshots = _open_puts(worker, put_slots, scopes)
+    for views in groups.values():
+        for view in views:
+            if not any(view.save_block_keys):
+                view.save_block_keys = []
     for req_id in scopes:
         owned = worker._owned_prefill_snapshot_keys.setdefault(req_id, set())
         previous_scope = worker._prefill_request_scopes.get(req_id)

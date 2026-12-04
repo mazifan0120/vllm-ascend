@@ -162,6 +162,10 @@ release their source slots before reuse.
 - MTP with one speculative token uses public keys qualified by the next
   block hash when native lookahead hashing is unavailable. A running request
   can restore its own partial or unqualified blocks from private snapshots.
+- A chunked Prefill request retains ownership of its Store GET sessions across
+  chunks. Each chunk renews the sessions it needs before starting PUTs. The
+  final Prefill load, cancellation, or preemption releases ownership. If
+  required shared KV cannot be restored, the worker stops the affected step.
 
 ## 3. Sparse KV Cache Offload on Decode
 

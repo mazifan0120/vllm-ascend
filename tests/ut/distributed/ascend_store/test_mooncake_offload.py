@@ -173,7 +173,8 @@ class TestMooncakeOffload(unittest.TestCase):
             with attention_transfer_window():
                 rows[previous * 2 : request.target_token_len * 2] = layer + 11
             worker.save_kv_layer(metadata)
-        self.assertFalse(worker.m_store.open_reads)
+        if request.is_last_chunk:
+            self.assertFalse(worker.m_store.open_reads)
 
     def test_real_shared_buffer_roundtrip_across_partial_and_aligned_chunks(self):
         for buffers in (1, 2):
@@ -183,6 +184,27 @@ class TestMooncakeOffload(unittest.TestCase):
                 self.run_step(worker, arrays, self.request(32, previous=20), 20)
                 self.run_step(worker, arrays, self.request(48, previous=32, last=True), 32)
                 self.assertFalse(errors)
+
+    def test_prefill_renews_get_sessions_until_last_chunk(self):
+        worker, arrays, errors = self.make_ring(prefill=True)
+        store = worker.m_store
+        self.run_step(worker, arrays, self.request(20))
+        first_key = worker._make_layerwise_full_key(0, b"hash-0".hex())
+        tail = worker._block_key_snapshots["request"][0][1].key
+        with (
+            patch.object(store, "batch_get_start", wraps=store.batch_get_start) as start,
+            patch.object(store, "batch_get_end", wraps=store.batch_get_end) as end,
+        ):
+            self.run_step(worker, arrays, self.request(32, previous=20), 20)
+            self.assertEqual(store.open_reads, {first_key, tail})
+            end.assert_not_called()
+            self.run_step(worker, arrays, self.request(48, previous=32, last=True), 32)
+            self.assertEqual(start.call_count, 2)
+            self.assertIn(first_key, start.call_args.args[0])
+            self.assertNotIn(tail, start.call_args.args[0])
+            end.assert_called_once()
+            self.assertIn(tail, end.call_args.args[0])
+        self.assertFalse(errors)
 
     def test_prefill_partial_snapshot_copies_only_valid_token_rows(self):
         worker, arrays, errors = self.make_ring(prefill=True)
@@ -194,7 +216,8 @@ class TestMooncakeOffload(unittest.TestCase):
         np.testing.assert_array_equal(saved[:, 8:], 0)
         self.run_step(worker, arrays, self.request(32, previous=20), 20)
         self.assertIn(snapshot.key, worker.m_store.complete)
-        self.run_step(worker, arrays, self.request(48, previous=32), 32)
+        self.run_step(worker, arrays, self.request(48, previous=32, last=True), 32)
+        worker.prepare_layerwise_step(self.make_metadata())
         self.assertNotIn(snapshot.key, worker.m_store.objects)
         self.assertFalse(errors)
 
@@ -345,7 +368,7 @@ class TestMooncakeOffload(unittest.TestCase):
                 with attention_transfer_window():
                     arrays[0][ids[end // 16 - 1]] = layer + 11
                 worker.save_kv_layer(meta)
-            self.assertFalse(worker.m_store.open_reads)
+            self.assertEqual(bool(worker.m_store.open_reads), end == 32)
         self.assertFalse(errors)
 
     def test_batch_put_start_is_not_per_layer_or_request(self):
@@ -368,6 +391,32 @@ class TestMooncakeOffload(unittest.TestCase):
             worker.prepare_layerwise_step(metadata)
         self.assertFalse(worker.m_store.open_reads)
 
+    def test_failed_load_plan_releases_get_sessions_held_from_prior_chunk(self):
+        worker, arrays, errors = self.make_ring(prefill=True)
+        self.run_step(worker, arrays, self.request(16))
+        self.run_step(worker, arrays, self.request(32, previous=16), 16)
+        self.assertTrue(worker.m_store.open_reads)
+        metadata = self.make_metadata()
+        request = self.request(48, previous=32)
+        request.block_ids_by_group = [[1]]
+        metadata.add_request(request)
+        with self.assertRaisesRegex(ValueError, "exceeds the allocated block table"):
+            worker.prepare_layerwise_step(metadata)
+        self.assertFalse(worker.m_store.open_reads)
+        self.assertFalse(errors)
+
+    def test_shutdown_ends_retained_public_reads_without_private_snapshots(self):
+        worker, arrays, _ = self.make_ring(prefill=True)
+        self.run_step(worker, arrays, self.request(16))
+        self.run_step(worker, arrays, self.request(32, previous=16), 16)
+        self.assertTrue(worker.m_store.open_reads)
+        worker.m_store.close = MagicMock()
+
+        worker.shutdown()
+
+        self.assertFalse(worker.m_store.open_reads)
+        worker.m_store.close.assert_called_once_with()
+
     def test_failed_put_start_does_not_enable_reuse(self):
         worker, _, _ = self.make_ring()
         worker.m_store.batch_put_start = lambda keys, sizes: [-1] * len(keys)
@@ -383,6 +432,17 @@ class TestMooncakeOffload(unittest.TestCase):
             self.run_step(worker, arrays, self.request(16))
         self.assertTrue(errors)
         self.assertFalse(worker.m_store.complete)
+
+    def test_failed_put_releases_get_sessions_retained_by_the_running_request(self):
+        worker, arrays, errors = self.make_ring(prefill=True)
+        self.run_step(worker, arrays, self.request(16))
+        self.run_step(worker, arrays, self.request(32, previous=16), 16)
+        self.assertTrue(worker.m_store.open_reads)
+        worker.m_store.batch_copy_put = lambda keys, *args: [-1] * len(keys)
+        with self.assertRaisesRegex(RuntimeError, "asynchronous transfer"):
+            self.run_step(worker, arrays, self.request(48, previous=32), 32)
+        self.assertFalse(worker.m_store.open_reads)
+        self.assertTrue(errors)
 
     def test_readmission_with_same_request_id_opens_a_fresh_snapshot(self):
         worker, arrays, _ = self.make_ring()
@@ -657,3 +717,30 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertTrue(next_step.load_spec.layerwise_previous_step)
         self.assertEqual(next_step.target_token_len, 16396)
         self.assertEqual(next_step.load_spec.kvpool_cached_tokens, 16395)
+
+    def test_scheduler_keeps_get_sessions_for_the_unaligned_final_chunk(self):
+        scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler.layerwise_offload = scheduler.use_block_key_layerwise = True
+        scheduler._unfinished_requests = {}
+        scheduler.cache_transfer_granularity = scheduler.hash_block_size = 16
+        scheduler.original_block_size = [16]
+        scheduler.kv_cache_group_families = ["default"]
+        scheduler.enable_partial_hash_hits = False
+        scheduler._discard_partial_chunks = True
+        tracker = RequestTracker(
+            "request",
+            token_len=32,
+            num_saved_tokens=16,
+            allocated_block_ids=[1, 2, 3],
+            num_prompt_tokens=32,
+            prefill_end_tokens=35,
+        )
+        load = scheduler._running_load_spec(tracker, 16)
+        self.assertFalse(
+            scheduler._build_req_meta(tracker, [b"one", b"two"], load, list(range(32)), False).is_last_chunk
+        )
+        tracker.token_len = 35
+        load = scheduler._running_load_spec(tracker, 32)
+        self.assertTrue(
+            scheduler._build_req_meta(tracker, [b"one", b"two"], load, list(range(32)), False).is_last_chunk
+        )

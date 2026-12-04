@@ -111,7 +111,15 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        metadata = super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        if metadata is not None and self.use_block_key_layerwise and self.layerwise_offload:
+            # The rounded Store publication boundary may precede the final
+            # chunk. Keep GET sessions through the actual Prefill endpoint.
+            prefill_end = (
+                request_tracker.prefill_end_tokens or request_tracker.num_prompt_tokens or len(prompt_token_ids)
+            )
+            metadata.is_last_chunk = request_tracker.token_len >= prefill_end
+        return metadata
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
