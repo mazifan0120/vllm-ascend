@@ -306,6 +306,33 @@ class TestMooncakeOffload(unittest.TestCase):
             self.run_step(worker, arrays, self.request(32, previous=16), 16)
         self.assertFalse(errors)
 
+    def test_competing_public_put_uses_private_fallback_without_token_ranges(self):
+        worker, arrays, errors = self.make_ring(prefill=True)
+        worker._prefill_token_ranges = False
+        store = worker.m_store
+        public = worker._make_layerwise_full_key(0, b"hash-0".hex())
+        start_put = store.batch_put_start
+        start_get = store.batch_get_start
+
+        def put(keys, sizes):
+            return [
+                -705 if key == public else start_put([key], [size])[0] for key, size in zip(keys, sizes, strict=True)
+            ]
+
+        def get(keys):
+            return [-703 if key == public else start_get([key])[0] for key in keys]
+
+        with (
+            patch.object(store, "batch_put_start", side_effect=put),
+            patch.object(store, "batch_get_start", side_effect=get),
+        ):
+            self.run_step(worker, arrays, self.request(16))
+            fallback = _private_full_key(public, worker._prefill_request_scopes["request"])
+            self.assertIn(fallback, store.complete)
+            self.assertNotIn(public, store.complete)
+            self.run_step(worker, arrays, self.request(32, previous=16), 16)
+        self.assertFalse(errors)
+
     def test_mtp_prefix_requires_the_same_successor_and_preserves_private_tail(self):
         worker, arrays, errors = self.make_ring(prefill=True)
         worker._prefill_mtp_keys = True

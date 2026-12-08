@@ -9,6 +9,7 @@ read. The worker tracks them by the existing request ID.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
@@ -170,6 +171,15 @@ def _private_full_key(key: str, scope: str) -> str:
     return f"{key}{_PRIVATE_FULL_SUFFIX}{scope}"
 
 
+def _put_rejection_details(rejected: dict[str, int]) -> str:
+    codes = Counter(rejected.values())
+    kinds = Counter(
+        "snapshot" if f"@{_SNAPSHOT_PREFIX}" in key else "private" if _PRIVATE_FULL_SUFFIX in key else "public"
+        for key in rejected
+    )
+    return f"rejected={len(rejected)}, codes={dict(sorted(codes.items()))}, kinds={dict(sorted(kinds.items()))}"
+
+
 def _open_puts(
     worker: LayerwiseKVPoolWorker,
     slots: list[tuple[ReqMeta, str, int | None, int]],
@@ -206,7 +216,10 @@ def _open_puts(
             if any(code != _OBJECT_ALREADY_EXISTS for code in rejected.values()) or any(
                 f"@{_SNAPSHOT_PREFIX}" in key for key in rejected
             ):
-                raise RuntimeError("Mooncake offload could not open a required PUT session")
+                raise RuntimeError(
+                    "Mooncake offload could not open a required PUT session: "
+                    + _put_rejection_details(rejected)
+                )
             fallbacks = []
             for view, key, slot, size in slots:
                 if key not in rejected:
@@ -215,8 +228,11 @@ def _open_puts(
                 if scope is None:
                     raise RuntimeError("Mooncake offload could not open a required PUT session")
                 fallbacks.append((view, _private_full_key(key, scope), slot, size))
-            if start_puts({key: size for _, key, _, size in fallbacks}):
-                raise RuntimeError("Mooncake offload could not open a private Prefill PUT session")
+            if (private_rejected := start_puts({key: size for _, key, _, size in fallbacks})):
+                raise RuntimeError(
+                    "Mooncake offload could not open a private Prefill PUT session: "
+                    + _put_rejection_details(private_rejected)
+                )
             slots = [*slots, *fallbacks]
     except Exception:
         worker._queue_layerwise_revoke_keys(list(started))
@@ -252,9 +268,8 @@ def prepare_offload_sessions(
         snapshot_scope = f"{snapshot_batch_id}:{request_index}"
         load_spec = request.load_spec
         running = load_spec is not None and load_spec.layerwise_previous_step
-        if worker._prefill_token_ranges:
-            scope = worker._prefill_request_scopes.get(request.req_id) if running else None
-            scopes[request.req_id] = scope or snapshot_scope
+        scope = worker._prefill_request_scopes.get(request.req_id) if running else None
+        scopes[request.req_id] = scope or snapshot_scope
         previous = worker._block_key_snapshots.get(request.req_id, {}) if running else {}
         snapshots = next_snapshots.setdefault(request.req_id, {})
         cached = load_spec.kvpool_cached_tokens if load_spec is not None and load_spec.can_load else 0

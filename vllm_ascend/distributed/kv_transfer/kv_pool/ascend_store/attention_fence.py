@@ -23,6 +23,7 @@ import torch
 
 _lock = threading.RLock()
 _attention_load_gate: AttentionLoadGate | None = None
+_pending_attention_load_gates: set[AttentionLoadGate] = set()
 
 
 class AttentionLoadGate:
@@ -46,6 +47,8 @@ class AttentionLoadGate:
                 event.record(stream or torch.npu.current_stream())
                 self._event = event
                 self._condition.notify_all()
+        with _lock:
+            _pending_attention_load_gates.discard(self)
 
     def cancel(self) -> None:
         """Release gated tasks after their caller has set its transfer abort flag."""
@@ -63,11 +66,13 @@ class AttentionLoadGate:
 
 
 def reset_attention_load_gate() -> AttentionLoadGate:
-    """Create a per-layer load gate for future-layer prefetch tasks."""
+    """Release the previous generation before creating this layer's gate."""
     global _attention_load_gate
+    _record_pending_attention_load_gates()
     load_gate = AttentionLoadGate()
     with _lock:
         _attention_load_gate = load_gate
+        _pending_attention_load_gates.add(load_gate)
     return load_gate
 
 
@@ -79,19 +84,22 @@ def get_attention_load_gate() -> AttentionLoadGate:
     return gate
 
 
+def _record_pending_attention_load_gates() -> None:
+    # A reset may install another connector's gate before the common connector
+    # boundary runs. Release every gate with queued work, not only the latest one.
+    with _lock:
+        load_gates = tuple(_pending_attention_load_gates)
+    for load_gate in load_gates:
+        load_gate.record()
+
+
 def record_attention_load_kv() -> None:
     """Allow future-layer loads after the current layer's load has completed."""
-    with _lock:
-        gate = _attention_load_gate
-    if gate is not None:
-        gate.record()
+    _record_pending_attention_load_gates()
 
 
 @contextmanager
 def attention_transfer_window():
     """Release future-layer prefetches at the attention boundary."""
-    with _lock:
-        load_gate = _attention_load_gate
-    if load_gate is not None:
-        load_gate.record()
+    _record_pending_attention_load_gates()
     yield
